@@ -1,278 +1,457 @@
-# Backend. Получение данных экрана «Мониторинг ошибок» РНУ НДФЛ
+# HRPY-35600 — «SA. Очистка interaction_log»: досье для самостоятельной реализации
 
-Дата: 11.12.2026. Статус: проект постановки по предоставленному контракту с предложенным пользователем изменением C для NOT_FOUND. Исходный контракт исключает такие строки; в этом проекте они сохранены, а task.status расширен. Согласование изменения и остальные вопросы перечислены в §11. Реализация API по исходному документу отложена.
+Собрано 23.12.2026, уточнено 24.12.2026. Источники: Jira HRPY-35600 (включая историю изменений),
+Confluence `Реализация сервиса Payroll.ReportsTax` (pageId **20734951666**) и её подстраницы,
+код `app-payroll-reports-tax`, миграции Liquibase, абсолютная спецификация `specification/absolut`.
 
-## 1. Цель и границы
+**Проверено дополнительно 24.12.2026:**
+- COMMENT'ы БД к `interaction_log` (миграции `20250211-00-1`, `20250311-00-2`): `interaction_code` =
+  «Идентификатор записи таблицы interaction», `status_type` = «Тип сообщения» (см. §4.2);
+- миграции `HRP-pipeline/.../v1.7.0/` — актуальный список (13 файлов), новых констант, кроме
+  `20261210-00-1-insert_constant_set_endpoint_versions.sql`, нет; `20261127-00-1-update_constant_set_enable_nob_auto_sending.sql`
+  переключает `quartz-jobs-settings.nob-auto-sending-enabled` в `'true'`;
+- в Confluence раздел про `constant_set` (на странице «2.3 настройки ReportsTax») **есть только
+  описание колонок** (`parameter`, `value`, `description`, пример `asnu_code_pulse`);
+  **механизм очистки в Confluence не описан** — «информационную таблицу» создаём с нуля;
+- **на `main.interaction_log` нет ни одного индекса** (проверено по всем миграциям) → `DELETE`
+  пойдёт seq scan; при реализации нужен индекс и/или батчи `LIMIT` (§4.5);
+- страница Confluence `21242480753` «Логирование бизнес-данных» — про BusinessLog, `interaction_log`
+  там не упоминается, к задаче не относится (§4.5);
+- **сверка Confluence (21495516559, раздел `constant_set`) с кодом и миграциями**: 10 из 17
+  актуальных констант в Confluence отсутствуют, `validation_run_auto` и `ndfl_rounding` указаны
+  с неверными значениями, `rnu_ndfl_launch_v2` удалена — подробности и таблица в §3.5;
+- **в Confluence про `interaction_log` нет ни одного упоминания** — структуру таблицы даём
+  из миграций (§2.2), механизм очистки описывается впервые (§7).
 
-Реализовать читающий API экрана «Мониторинг ошибок» для **одного задания формирования РНУ НДФЛ**. Единственный вход — обязательный jobId. Одним запросом вернуть сводку отклонений и полный список результатов валидации этого задания с реквизитами связанных задач.
+---
 
-Вызов не изменяет таблицы `rnu_report`/`rnu_audit`, не запускает формирование отчёта, валидацию, отправку в Validator или создание задач. Новые таблицы и миграции не входят в задачу. Доработки приёма номера задачи через Kafka — отдельные зависимости §9.
+## 1. Постановка задачи (дословно из Jira, версия на 23.12.2026)
 
-Работы по отображению макета, цветам/подписям статусов, префиксу «№», настройкам колонок и клиентской навигации относятся к отдельной frontend-задаче. Backend передаёт полные данные, включая необрезанный message.
+> Проработать механизм очистки через константы в таблице constant_set
+>
+> Необходимо обеспечить возможность очистки таблицы с определенной даты, по типу сообщения,
+> идентификатору записи таблицы interaction, году.
+>
+> Создать информационную таблицу в confluence в соответствующем разделе.
+>
+> Вариант реализации согласовать с ~22238757 *(Кудряшов Андрей Сергеевич)*
+>
+> Так же, в рамках этой задачи, к названию констант (описанию) в таблице constant_set относящихся
+> к учету НОБ, отправке в МС, Организатор расчета, запросу ЕПК и пр. фоновым процессам, не
+> относящихся к РНУ, добавить приставку "НОБ" в начале.
+> Например: НОБ.Переменная для управления списком, пропускаемых систем-источников
 
-## 2. Основание
+**Метаданные тикета:**
 
-- Уточнение пользователя: мониторинг показывает ошибки одного задания; jobId — обязательный и единственный вход.
-- Предложение пользователя от 11.12.2026, вариант C: не исключать NOT_FOUND из items/summary, возвращать task.status=NOT_FOUND третьим значением.
-- Раздел «Ручка 2. Мониторинг ошибок по заданию», строки 212–337; источники полей — строки 364–405.
-- основной текст относится к статистике, но содержит связь `validation_run → validation_result`, требование согласованности счётчиков и ссылки на смежные задачи.
-- Приложенный макет: две сводные величины и детальная таблица отклонений. Числа и записи на макете — иллюстрации.
+| Поле | Значение |
+|---|---|
+| Тип | Task (SA) |
+| Статус | In Progress |
+| Приоритет | Minor |
+| Исполнитель | Масюкевич Андрей Дмитриевич |
+| Автор / согласующий | Кудряшов Андрей Сергеевич (`22238757`) |
+| Метки | `SDD` |
+| Создана | 22.12.2026, 11:34 |
+| Epic Link | HRPY-28143 |
 
-Репозиторий и DDL непосредственно не проверены. Маппинг ниже взят из нового контрактного документа. При расхождении источников оно отмечено, а не устранено выдуманным правилом.
+**Важно про историю тикета.** HRPY-35600 — клон HRPY-34481, и изначально в нём была фронтовая
+постановка («FRONT. Просмотр РНУ НДФЛ из журнала планировщика» / «Java», «Необходимо реализовать
+переход из журнала формирования отчетности в просмотр РНУ НДФЛ»), которую 23.12.2026 полностью
+заменили на текущую постановку про очистку `interaction_log` (summary стал «SA. Очистка
+interaction_log», метки `SDD`). Ссылки на остатки старого описания в задачах-клонах (напр.
+HRPY-35745 «Заполнение даты начисления + эндпоинты для фронта») к этой задаче **не относятся** —
+это отдельная ветка работ.
 
-Важно для интерпретации макета: слева показаны **задача ПрофТрекера и её статус**, справа — **номер заявки УП**. Это разные сущности. Статус задачи не равен `rnu_report.job.status`. Предыдущий проект API со сведениями job в каждой строке и пагинацией заменён данным контрактом.
+**Требование «создать информационную таблицу в Confluence в соответствующем разделе»** —
+информационная таблица о созданном механизме очистки (какие константы, что чем управляют,
+как запускать) должна быть добавлена в раздел сервиса на странице 20734951666 (см. §7).
 
-## 3. API: запрос
+---
 
-```http
-POST /v1/rnu/report/errors
-Content-Type: application/json
-```
+## 2. Что такое `interaction_log` сегодня
 
-```json
-{
-  "jobId": "5831deb9-7727-4347-a5aa-00548d666d3b"
-}
-```
+### 2.1. Назначение
 
-| Параметр | Где | Тип | Обязательность | Источник |
+Таблица `main.interaction_log` — журнал (лог) взаимодействий сервиса с внешними системами
+(логика НОБ ↔ Мастер-система). Наполняется в двух потоках:
+
+| Поток | `interaction_code` | Кто пишет | Что фиксируется |
+|---|---|---|---|
+| Входящие НОБ (внешних систем) | `NOB1` | `NobLoggingService` | шаги обработки пакета НОБ из `DST.MSNDFL.CHANGE_NOB.V1`: валидационные ошибки по пакету, статус `clientData`, сообщения по сотрудникам |
+| Исходящие НОБ Пульс в МС | `NOB2` | `InteractionLogNob2Service` | запись №1 — факт отправки пакета (`logSent`), запись №2 — ответ пакета + поперационные записи (`logReply`) |
+
+`NOB3` существует в enum `interaction_code_enum` (добавлен миграцией `20250311-00-2`), но
+в разобранной бизнес-логике не используется.
+
+### 2.2. Схема таблицы (актуальная)
+
+Миграции: `20250211-00-1-create_initial_tables.sql` (первичная),
+`20260929-00-1-alter_interaction_log_request_id_to_uuid.sql` (request_id BIGINT → UUID),
+`20261007-00-1-alter_interaction_log_add_system_code_payroll_id.sql` (+`system_code`, `payroll_id`).
+
+| Колонка | Тип | Nullable | Смысл |
+|---|---|---|---|
+| `id` | UUID | NOT NULL, PK | Идентификатор записи (`gen_random_uuid()`) |
+| `epk_id` | BIGINT | да | ЕПК (Единый профиль клиента); для NOB1 — `masterEpkId` |
+| `interaction_code` | enum `interaction_code_enum` | NOT NULL, FK → `interaction.code` | `NOB1` / `NOB2` / `NOB3` — **тип сообщения** |
+| `year` | SMALLINT | да | Год НОБ |
+| `request_id` | UUID | да | Идентификатор запроса (`rq_uuid` пакета НОБ, NOB2); для NOB1 — NULL |
+| `base_type` | enum `base_type_enum` | да | Базовый тип: `GENERAL` / `BENEFITS` / `INVEST` |
+| `status_type` | enum `message_type_enum` | NOT NULL | Тип статуса: `S` SUCCESS, `E` ERROR, `W` WARNING, `I` INFO |
+| `status_code` | SMALLINT | да | Числовой код статуса (0 — успех; 0..4 — успешный ответ МС) |
+| `status_text` | TEXT | да | Текст статуса (`'Отправлено в МС'`, `'Успешно обработано'`, `error_message`) |
+| `created_at` | TIMESTAMP | NOT NULL | Время записи (единое на группу размноженных строк) |
+| `system_code` | VARCHAR(10) | да | Код внешней системы-источника НОБ (поток NOB1) |
+| `payroll_id` | UUID | да | Ключ сотрудника (`main.payroll_person`) (поток NOB1) |
+
+Справочник типов сообщений — таблица `main.interaction` (`code` PK, `description`), с ней
+`interaction_log.interaction_code` связана внешним ключом `interaction_log_interaction_fk`.
+
+> Для требования «очистка … по возможным статусам» поле — это **`status_type`** (S/E/W/I).
+> Для «по типу сообщения» — **`interaction_code`** (NOB1/NOB2/NOB3).
+
+### 2.3. Представление BI
+
+`biview_main.interaction_log` пересоздаётся миграцией `20261007-00-1` и содержит проекцию:
+`id, epk_id, interaction_code, year, request_id, base_type, status_code, status_text, created_at,
+status_type, system_code, payroll_id`. При изменении состава колонок таблицы представление
+надо пересоздать (`DROP VIEW` → `ALTER` → `CREATE OR REPLACE VIEW`) — как уже делалось.
+
+### 2.4. Доступ к таблице через API
+
+- `GET /api/v1/log?dateTime=…&code=NOB1|NOB2&personId=…` — `InteractionLogController`,
+  `InteractionLogService.getLogs`, право `PUZ_PAYROLL_ADMIN`. Это **только чтение** логов по
+  моменту создания записи `employee_foreign_nob`; ручки очистки сейчас нет.
+- `interaction_log` входит в белый список выгрузки таблиц схемы `main` (`MainTableNameEnum.INTERACTION_LOG`,
+  `SUPPORTED`), период отбора — по `created_at` в полуинтервале `[:from, :to+1 день)`.
+
+### 2.5. Репозитории и сущность
+
+- `entity/InteractionLog.java` (Spring Data JDBC, `@Table("interaction_log")`).
+- `repository/InteractionLogRepository.java` — `findAll()`, `findByDateTimeAndCodeAndPersonId(...)`.
+- `repository/custom/InteractionLogCustomRepository.java` + `impl/InteractionLogCustomRepositoryImpl.java` —
+  `saveAll(List<InteractionLog>)` — batch INSERT всех 12 колонок через `JdbcTemplate`/`BatchPreparedStatementSetter`.
+
+---
+
+## 3. Что такое `constant_set` и как с ним работать
+
+### 3.1. Таблица
+
+`rnu_setting.constant_set` — справочник констант и опций:
+
+| Колонка | Тип | Смысл |
+|---|---|---|
+| `parameter` | PK | Наименование параметра |
+| `value` | — | Значение |
+| `description` | text | Описание (добавлено миграцией `20260714-00-1`, оттуда же `TRUNCATE` и повторное заполнение) |
+
+Отдельное представление `biview_rnu_setting.constant_set` (`parameter`, `value`, `description`).
+
+### 3.2. Как читаются/пишутся константы в коде
+
+- `repository/custom/impl/ConstantSetCustomRepositoryImpl.java`:
+  - `getValueByParameter(parameter)` — `queryForObject` (бросает `EmptyResultDataAccessException`,
+    если строки нет);
+  - `findValueByParameter(parameter)` — `queryForList` → `stream().filter(Objects::nonNull).findFirst()`
+    (**без исключения**, `Optional<String>`);
+  - `setValueForParameter(parameter, value)` — `UPDATE … SET value=? WHERE parameter=?`, возвращает
+    число обновлённых строк; при 0 → `ApiException(CONSTANT_SET_PARAMETER_NOT_FOUND)` (404).
+- `service/rnu_ndfl/impl/ConstantSetServiceImpl.java`:
+  - `getValueByParameter`, `findValueByParameter`, `setValueForParameter`;
+  - **`isProcessEnabled(parameter)`** — таблица истинности переключателей: включено, если
+    `value` непустое после `trim` и не равно `false` без учёта регистра; пусто / NULL / нет строки —
+    выключено (**fail-closed**). Это стиль для новых флагов процессов.
+
+### 3.3. Как ставить/менять константы извне
+
+- REST: `POST /api/v1/constant-set/set-value` (`rnu_setting.yml`, `RnuSettingController`, право
+  `PUZ_PAYROLL_ADMIN`), тело `ConstantSetRequest { parameter, value }`. Обновляет **только
+  существующий** `parameter`; иначе `404 CONSTANT_SET_PARAMETER_NOT_FOUND`.
+- Ручные SQL-миграции `INSERT INTO constant_set (parameter, value, description) … ON CONFLICT
+  (parameter) DO NOTHING;` — так заводятся новые константы.
+- Чтение в рантайме — без кэша, переключение применяется со следующего обращения.
+
+### 3.4. Все константы `constant_set` на 23.12.2026 (из миграций)
+
+Собраны из `src/test/resources/db/changelog/**` (то же что `HRP-pipeline/.../dbscripts/liquibase/**`).
+
+| `parameter` | `value` по умолчанию | `description` (как в БД) | Тип | Требует приставки «НОБ.»? |
 |---|---|---|---|---|
-| jobId | JSON body | string, UUID | Да, непустое значение | `rnu_report.job.id` |
+| `asnu_code_pulse` | `1000` | Код АСНУ. Используется в теге «КодАС» XML файла для отправки в ФП НДФЛ | РНУ | нет |
+| `update_xml_file_id` | `X` | Заполнение значения xml_file_id.person_id_xml при создании XML… (тестирование) | РНУ/тест | нет |
+| `data_market_not_in_app_version` | `SAP.HIST, SAP.PILOT` | Значение атрибута notInAppVersion в датасете defaultReportTaxRnuQuarterRep… | РНУ | нет |
+| `xml_create_send_auto` | `` | При включенной опции формирование XML файла и отправка в ФП НДФЛ выполняется автоматически | РНУ | нет |
+| `ndfl_rounding` | `1` | Допустимое расхождение при округлении налогов. Используется при валидации | РНУ | нет |
+| `validation_result_sending` | `X` | При включенной опции выполняется автоматическая отправка результатов проверок РНУ НДФЛ в сервис Валидация | РНУ | нет |
+| `validation_run_auto` | `` | При включенной опции выполняется автоматический запуск проверок РНУ НДФЛ | РНУ | нет |
+| `department_pao` | `38` | Департамент, по которому запрашиваются данные в агрегатор… если отчёт по компании companyId = PAOSberbank | РНУ | нет |
+| `version.load-person-relations-enabled` | `v2` | Версия пути Агрегатора HcmDataMart для загрузки do_person_relation: /doid/reports/tax | фон/НОБ | **да** |
+| `version.doid-reports-tax-payrolls` | `v3` | Версия пути Агрегатора HcmDataMart /doid/reports/tax/payrolls | фон/НОБ | **да** |
+| `load-person-relations-enabled` | `` | Запрос списков сотрудников из агрегатора при старте приложения | фон/НОБ | **да** |
+| `quartz-jobs-settings.epk-update-enabled` | `` | Запрос ЕПК из Адаптера ЕПК (ночная проверка с последующим запросом отсутствующих ЕПК) | фон/ЕПК | **да** |
+| `integrations.nob-to-org-enabled` | `` | Отправка НОБ в Организатор расчета после получения НОБ внешних систем из топика DST.MSNDFL.CHANGE_NOB.V1 | фон/НОБ | **да** |
+| `integrations.second-sign-processing-enabled` | `` | Обработка событий второй подписи из топика hrp.app.payrolldatamarket.domain.secondsign | фон | **да** |
+| `quartz-jobs-settings.nob-auto-sending-enabled` | `` | Отправка НОБ Пульс в МС НДФЛ | фон/НОБ | **да** |
+| `oss-legal-entity-requisite-processing-enabled` | `` | Обработка событий БСР из топика hrp.app.ommgm-maintenance.aggregator.domain.legal-entity-requisite | фон | **да** |
+| `foreign-nob-skipped-system-codes` | `HR` | Переменная для управления списком, пропускаемых систем-источников НОБ | фон/НОБ | **да** |
 
-Query-параметров, серверных фильтров, page/size и параметров сортировки нет. Ответ возвращается целиком; скрытого ограничения числа items быть не должно. POST используется как согласованный метод читающего API.
+> Имена `parameter` шести переключателей фоновых процессов (HRPY-32209) специально сделаны
+> равными названиям настроек Config Manager (с префиксами `integrations.` / `quartz-jobs-settings.`),
+> т.к. `POST /v1/constant-set/set-value` работает только по существующему `parameter`.
+> Переименовывать **`parameter`** этих строк нельзя без ломки API и кода — приставка «НОБ.»
+> относится к **названию (описанию)**, см. §5.
 
-Проверить корректность тела/UUID, существование задания и доступ пользователя. Отсутствие прогонов или результатов не означает отсутствие самого задания.
+### 3.5. Сверка Confluence ↔ код: что расходится (24.12.2026)
 
-## 4. API: ответ
+Сверял страницу Confluence «2.3 настройки ReportsTax (основные)» (pageId **21495516559**, раздел
+`constant_set`) с фактическими миграциями и кодом. Расхождения:
 
-Верхний уровень содержит summary и items. Одно отклонение — один элемент items. Поле id обязательно сохраняется: комбинация personId/doId/validationCheckCode не уникальна.
+| Константа | В Confluence | В коде/миграциях (актуально) | Что ещё |
+|---|---|---|---|
+| `validation_run_auto` | `value = X` | `value = ''` (миграция `20261001-00-1`) | в Confluence неверное значение |
+| `ndfl_rounding` | `value = 1,5` | `value = 1` (миграция `20260914-00-1`) | в Confluence устаревшее значение |
+| `rnu_ndfl_launch_v2` | есть в таблице (зачёркнута) | **удалена** миграцией `20261105-00-1` (HRPY-29316) | строки в БД нет |
+| `xml_create_send_auto` | `value = ''` (описание) | `''` после `20260714-00-1`; ранее было `X` (миграция `20260317-00-1`), UAT-миграция ставит `null` | совпадает |
+| `department_pao` | — (нет строки) | `value = 38` (миграция `20260806-00-1`) | **в Confluence отсутствует** |
+| `version.load-person-relations-enabled` | — (нет строки) | `v2` (миграция `20261210-00-1`, HRPY-34668) | **в Confluence отсутствует** |
+| `version.doid-reports-tax-payrolls` | — (нет строки) | `v3` (миграция `20261210-00-1`) | **в Confluence отсутствует** |
+| 6 переключателей фоновых процессов (HRPY-32209) + `foreign-nob-skipped-system-codes` | — (нет строк) | добавлены миграциями `v1.5.0/20261106-00-1` и `20261110-00-1` | **в Confluence отсутствуют** |
 
-### 4.1 Пример ответа 200
+**Дополнительно:**
+- В Confluence `constant_set` описана только структура + пример `asnu_code_pulse`; текущий
+  раздел **не содержит** 10 из 17 актуальных констант (6 флагов, версии путей, `department_pao`,
+  `foreign-nob-skipped-system-codes`).
+- В Confluence нет `description` про `validation_run_auto` как переключателя — там он указан
+  с `X`, хотя в коде по умолчанию пусто (fail-closed по `isProcessEnabled`).
+- **Про `interaction_log` в Confluence нет вообще** (ни на странице настроек, ни на странице
+  «Структура данных» — там только вложения DBML); механизм очистки будет описан впервые.
+- **`ndfl_rounding` описан как «1,5»** (запятая) — в БД строка `'1'`.
 
-Иллюстрация трёх самостоятельных отклонений двух человек. Во втором элементе блок task намеренно отсутствует, номер заявки при этом сохранён. Третий элемент показывает NOT_FOUND по варианту C; номер задачи в этом примере известен. Значения идентификаторов и номеров условные.
+**Вывод:** информационную таблицу в Confluence нужно заполнить по актуальному списку из §3.4
+(17 констант), а не копировать существующую таблицу со страницы 21495516559.
 
-```json
-{
-  "summary": {
-    "failedPersons": 2,
-    "totalErrors": 3
-  },
-  "items": [
-    {
-      "id": "f395a510-0b59-4fef-a11a-b9b5b95b89f1",
-      "requisitionNumber": "125623",
-      "validationCheckCode": "2001",
-      "doId": "fc74a8f9-1a8d-4d22-9b51-9ab3d6ae110d",
-      "personId": "502ad629-dda6-440d-87d8-2516f5dd8044",
-      "employeeNumber": "022060705",
-      "message": "Полный текст первого отклонения с параметрами расчёта.",
-      "task": {
-        "proftrackerNumber": "14341321",
-        "status": "IN_PROGRESS"
-      }
-    },
-    {
-      "id": "c4077225-34c4-476f-8355-0d8dd67fc1cc",
-      "requisitionNumber": "125624",
-      "validationCheckCode": "2001",
-      "doId": "fc74a8f9-1a8d-4d22-9b51-9ab3d6ae110d",
-      "personId": "502ad629-dda6-440d-87d8-2516f5dd8044",
-      "employeeNumber": "022060705",
-      "message": "Полный текст второго самостоятельного отклонения того же кода."
-    },
-    {
-      "id": "41fdd607-7926-432e-9cca-6b16e7a24a4b",
-      "requisitionNumber": "125625",
-      "validationCheckCode": "2001",
-      "doId": "76820529-a3a1-4687-94de-f891492f0b5b",
-      "personId": "e3454612-539a-45f1-bd1f-7152155d6040",
-      "employeeNumber": "022060706",
-      "message": "Отклонение второго человека, сохранённое при статусе отправки NOT_FOUND.",
-      "task": {
-        "proftrackerNumber": "14341322",
-        "status": "NOT_FOUND"
-      }
-    }
-  ]
-}
-```
+---
 
-### 4.2 Поля и маппинг
+## 4. Реализация требования «очистка через константы в constant_set»
 
-| Поле ответа | Тип | Источник / правило |
-|---|---|---|
-| summary.failedPersons | int64 | Количество различных непустых person_id отображаемого набора |
-| summary.totalErrors | int64 | Количество отображаемых отклонений, один результат считается один раз |
-| items | array | Все отображаемые отклонения задания, без пагинации |
-| items[].id | UUID | `rnu_audit.validation_result.id` |
-| items[].requisitionNumber | string | `rnu_audit.validation_sending_item.requisition_number` по validation_result_id |
-| items[].validationCheckCode | string | `rnu_audit.validation_result.validation_check_code` |
-| items[].doId | UUID | `rnu_audit.validation_result.do_id` |
-| items[].personId | UUID | `rnu_audit.validation_result.person_id` |
-| items[].employeeNumber | string | `rnu_report.job_person.employee_number` по **паре (job_id, do_id)** |
-| items[].message | string | `rnu_audit.validation_result.message`, полностью |
-| items[].task | object, необязательный | Формирование по выбранной записи отправки и fix_status, см. §6 |
-| items[].task.proftrackerNumber | string; пустое представление уточняется | `rnu_audit.validation_sending_item.proftracker_task_number` |
-| items[].task.status | string enum | IN_PROGRESS / DONE / NOT_FOUND; третье значение — проект изменения C, см. §6 |
+### 4.1. Что уже есть как фон
 
-Номера задач, заявок, ТН и код проверки передаются строками без потери ведущих нулей. Backend не добавляет префикс «№», подписи и цвета статусов. requisitionNumber остаётся на уровне items независимо от наличия task.
+- Разовая очистка (не механизм) — миграция `v1.7.0/20261207-00-2-truncate_payroll_tables.sql`
+  (HRPY-34301): `TRUNCATE TABLE main.interaction_log;` в составе `payroll_person`,
+  `epk_person_relation`, `employee_foreign_nob`, `interaction_log`.
+- Шесть флагов фоновых процессов в `constant_set` (HRPY-32209) — образец, как добавлять
+  управляемые константой процессы: миграция `v1.5.0/20261106-00-1-insert_process_switch_constants.sql`,
+  чтение через `ConstantSetService.isProcessEnabled`, **все значения пустые (fail-closed)**.
+- Cron-задачи Quartz: `QuartzRegisterStartJob` регистрирует все бины `AbstractJob` по cron из
+  `@Value("${scheduler.<...>.cron}")`; решение о выполнении принимается в `executeJob` (можно
+  держать за константой, как в `EmployeePyNobJob`, `SetMatchBetweenDoPersonAndEpkPersonJob`).
+- Существующие cron-конфиги в `application.yml`: `scheduler.xml-file-processing.cron`,
+  `scheduler.nob-request.cron`, а также cron в `EmployeePyNobJob`, `NobRequestTimeoutJob` и др.
+- Право администратора: `Actions.PUZ_PAYROLL_ADMIN`
 
-Отсутствие дополнительной связи не должно удалять само отклонение. Например, у SAP-задания может отсутствовать подходящая job_person: нельзя потерять результат из-за получения ТН через обязательное соединение. Представление отсутствующих employeeNumber/requisitionNumber и прочих nullable-полей необходимо закрепить в итоговой схеме; рекомендуется явный null, если иное не установлено контрактом. Для task уже установлено отдельное правило отсутствия всего поля.
+### 4.2. Что требуется реализовать (требования из постановки)
 
-## 5. Выборка данных и сводка
+Механизм очистки `main.interaction_log`, управляемый **константами в `rnu_setting.constant_set`**,
+с фильтрами (все — независимые, опциональные):
 
-### 5.1 Базовые результаты
+1. **с определённой даты** — по `created_at`;
+2. **по типу сообщения** — по `status_type` (`S`/`E`/`W`/`I`) *(т.к. COMMENT в БД к `status_type`
+   буквально «Тип сообщения»)*;
+3. **по идентификатору записи таблицы interaction** — по `interaction_code` (COMMENT в БД к этой
+   колонке буквально «Идентификатор записи таблицы interaction» → это `NOB1`/`NOB2`/`NOB3`);
+4. **по году** — по `year`.
 
-1. Проверить задание и доступ.
-2. Найти `rnu_audit.validation_run` с `job_id = request.jobId`.
-3. Получить связанные `rnu_audit.validation_result` по validation_run_id. Прямого job_id в validation_result нет.
-4. Для каждого результата получить связанную запись `validation_sending_item` по validation_result_id. Если отправок несколько, правило выбора требует подтверждения (§11); произвольный выбор недопустим.
-5. Сохранить все полученные результаты независимо от fix_status и наличия отправки. В частности, NOT_FOUND не является условием исключения.
-6. Обогатить результаты ТН по (jobId, doId), номером заявки и блоком task. Для выбранного fix_status=NOT_FOUND вернуть task.status=NOT_FOUND.
-7. По полному набору результатов вычислить summary и вернуть весь items.
+> **НОВОЕ (уточнено 24.12.2026 по COMMENT'ам в миграции `20250211-00-1-create_initial_tables.sql`):**
+> `COMMENT ON COLUMN interaction_log.interaction_code IS 'Идентификатор записи таблицы interaction'`,
+> `COMMENT ON COLUMN interaction_log.status_type IS 'Тип сообщения'` (миграция `20250311-00-2`).
+> То есть «тип сообщения» и «идентификатор записи таблицы interaction» — это **разные** колонки
+> (`status_type` и `interaction_code`), дубля в постановке нет. Вопрос из §6 п.2 закрыт:
+> `interaction_code` = ссылка на справочник `interaction.code` = `NOB1/NOB2/NOB3`.
 
-В предоставленном контракте нет отбора только последнего прогона: текущая постановка охватывает результаты связанных прогонов задания. Правило «последний/успешный прогон» не вводится скрыто; если оно требуется, нужно уточнение источника требований.
+### 4.3. Предлагаемое решение (согласовать с 22238757)
 
-Не фильтровать результаты по датам доходов из статистики. Не искать ошибку по одному personId без связи с заданием. Не объединять самостоятельные ошибки по совпадающим doId/personId/коду; их различает validation_result.id.
+Константа-ключ `interaction_log_cleanup` со значением в формате фильтра (или несколько констант
+под каждый фильтр). Два рабочих варианта на выбор:
 
-### 5.2 Общий набор для списка и счётчиков
+**Вариант A — одна константа с JSON-фильтром:**
 
-Набор E — все validation_result связанных прогонов задания, без фильтра по fix_status. Для E:
+`parameter = 'interaction_log_cleanup'`, `value = '{"before":"2025-01-01","interactionCode":"NOB1","year":2024}'`
+(фильтры опциональны; пустое значение/нет строки — очистка выключена).
 
-- totalErrors = количество отклонений в E;
-- failedPersons = количество различных непустых person_id в E;
-- totalErrors = items.length, поскольку пагинации нет;
-- failedPersons не больше totalErrors.
+**Вариант B — отдельные константы-фильтры:**
 
-Пример: два отклонения человека А и одно человека Б дают failedPersons=2, totalErrors=3. Повторяющийся человек учитывается один раз, даже если у него несколько договорных отношений. Результат с person_id=null, если такие результаты допустимы, увеличивает totalErrors, но не failedPersons.
+| `parameter` | Назначение |
+|---|---|
+| `interaction_log_cleanup_enabled` | переключатель (по `isProcessEnabled`) |
+| `interaction_log_cleanup_from` | дата, с которой удалять (`created_at >=`) |
+| `interaction_log_cleanup_interaction_code` | тип сообщения (`NOB1`/`NOB2`/`NOB3`) |
+| `interaction_log_cleanup_year` | год (`year =`) |
 
-Счётчики рассчитываются по базовым результатам валидации, а не по строкам соединения с отправками. Для обогащения определить единственную релевантную отправку результата. Соединения с отправками не должны размножать строку ошибки. Отсутствие отправки не исключает отклонение: строка возвращается без task. Переход fix_status в NOT_FOUND сам по себе не меняет состав items и значения счётчиков.
+(для п.3 «по идентификатору записи таблицы interaction» — либо использовать `interaction_code`,
+либо добавить `interaction_log_cleanup_epk_id`/`request_id` — согласовать.)
 
-### 5.3 Согласованность со статистикой — предлагаемое решение C
+Исполнитель механизма — **Quartz-джоба** (новый `InteractionLogCleanupJob extends AbstractJob`),
+cron из `application.yml` (напр. `scheduler.interaction-log-cleanup.cron`, раз в сутки/ночь),
+который: проверяет `isProcessEnabled`/наличие значения → собирает `DELETE FROM main.interaction_log
+WHERE <фильтры>` (через `JdbcTemplate`, с ограничением батча/`LIMIT`, чтобы не блокировать таблицу)
+→ логирует число удалённых строк. Альтернатива по cron — не запускать, а триггерить вручную
+(`DELETE`-метод в `InteractionLogCustomRepository` + эндпоинт админа `PUZ_PAYROLL_ADMIN`), если
+согласуют ручной запуск.
 
-Не исключать NOT_FOUND, включать такие результаты в items и оба счётчика; отображать выбранный статус отправки через task.status=NOT_FOUND. Формула failedPersons — count(distinct person_id) по validation_result через validation_run.job_id, как у statistics.persons.failed. Для устранения именно этого расхождения изменение формулы статистики HRPY-34183 не требуется.
+**Миграция (`INSERT INTO rnu_setting.constant_set …`)** — завести новые константы с пустым `value`
+(выключено по умолчанию), `ON CONFLICT (parameter) DO NOTHING`.
+**Не забыть:** миграцию добавить в **оба** дерева (`src/test/resources/db/changelog/...` и
+`HRP-pipeline/app-payroll-reports-tax/dbscripts/liquibase/reportstax/sql/app/...`), обновить
+`changelog-vX.Y.Z-cumulative.yml`.
+Версия релиза — текущий инкремент `1.7.0` или следующий — уточнить у Кудряшова.
 
-Пример: у человека А два отклонения — IN_PROGRESS и NOT_FOUND; у человека Б одно — NOT_FOUND. По варианту C возвращаются три элемента: totalErrors=3, failedPersons=2. При прежнем исключении осталось бы totalErrors=1, failedPersons=1.
+### 4.4. Точки кода, которые надо будет тронуть
 
-Различать два эффекта исключения: число физлиц уменьшается только для людей, у которых все результаты исключены как NOT_FOUND; при смешанных статусах человек остаётся учтённым. Число отклонений уменьшается на каждую исключённую запись, в том числе у людей со смешанными статусами.
+| Файл | Зачем |
+|---|---|
+| `src/main/java/.../util/GlobalConstants.java` | новые константы `parameter` |
+| `src/main/java/.../repository/custom/InteractionLogCustomRepository.java` (+`impl/`) | метод `delete(...)` с фильтрами (`JdbcTemplate`) |
+| `src/main/java/.../config/quartz/job/impl/InteractionLogCleanupJob.java` (новый) | джоба по `AbstractJob`, cron |
+| `src/main/resources/application.yml` | cron очистки |
+| `.../db/changelog/.../insert_*constant_set*.sql` + cumulative | миграция новых констант |
+| `specification/absolut/04-interaction-log/*` и `00-general/config.md` | актуализация абсолютной спецификации |
+| Confluence pageId 20734951666 → «информационная таблица» (см. §7) | документация механизма |
 
-### 5.4 Порядок и согласованность чтения
+### 4.5. Что проверить в реализации (риски)
 
-Контракт требует стабильного порядка, в котором validation_result.id является последним разрешающим ключом. Остальные ключи не указаны. Для конкретизации предлагается personId ASC, doId ASC, validationCheckCode ASC, id ASC; отсутствие значений размещать после заполненных. Подтвердить порядок до фиксации примеров приёмки.
+- **Индексов на `interaction_log` НЕТ** (проверено 24.12.2026 по всем миграциям `v1.0.0`–`v1.7.0`:
+  ни одного `CREATE INDEX` на таблицу; в `v1.7.0/20261208-00-1-create_optimization_indexes.sql`
+  индексы созданы только для `rnu_data`, `outbox_business_log`, `payroll_person`). `DELETE` по
+  `created_at`/`year`/`interaction_code` пойдёт seq scan → на больших объёмах блокировка/долгий
+  лок. **При реализации добавить индекс** (напр. `idx_interaction_log_created_at`,
+  `(created_at)`, при необходимости `(interaction_code, year)`) и/или удалять батчами `LIMIT`.
+- **Связанные страницы Confluence:** `21242480753` «Логирование бизнес-данных» — это про сервис
+  **BusinessLog** (журналирование изменений бизнес-данных: `employee_foreign_nob`,
+  `orgcalc_tax_setting` и др.), **`interaction_log` там не упоминается** — к очистке
+  `interaction_log` отношения не имеет, как источник не нужен.
+- **FK:** на `interaction_log` внешних FK нет (кроме ссылки `interaction_code` → `interaction.code`
+  в обратную сторону), CASCADE не нужен — подтверждено в `20261207-00-2-truncate_payroll_tables.sql`.
+- **`biview_main.interaction_log`** — представление переживёт `DELETE` (это не DDL).
+- **Fail-closed**: пустая константа → ничего не удаляется (как у переключателей HRPY-32209).
+- **Тип `parameter`:** API `set-value` обновляет только существующий `parameter` → миграция
+  обязательна.
 
-summary и items формируются по одному согласованному состоянию данных в рамках запроса. Если между двумя запросами появились отклонения или изменились статусы отправки, ответ закономерно может измениться; стабильность порядка относится к неизменному набору.
+---
 
-## 6. Формирование task и статусов
+## 5. Второе требование: приставка «НОБ.» к названиям (описаниям) констант
 
-| Выбранный fix_status | Включать отклонение | task в ответе |
-|---|---|---|
-| COMPLETED | Да | Объект со status=DONE |
-| PROCESSING | Да | Объект со status=IN_PROGRESS |
-| REJECTED | Да | Объект со status=IN_PROGRESS, маппинг требует подтверждения |
-| INACTIVE | Да | Объект со status=IN_PROGRESS, маппинг требует подтверждения |
-| NOT_FOUND | Да | Объект со status=NOT_FOUND; проект изменения C |
-| NULL | Да | Поле task отсутствует целиком |
-| Нет записи отправки | Да | Поле task отсутствует целиком |
+> «к названию констант (описанию) в таблице constant_set относящихся к учету НОБ, отправке в МС,
+> Организатор расчета, запросу ЕПК и пр. фоновым процессам, не относящихся к РНУ, добавить приставку
+> "НОБ" в начале. Например: **НОБ.Переменная для управления списком, пропускаемых систем-источников**»
 
-Для NOT_FOUND таблица меняет исходный контракт: вместо исключения строки вводится третье значение task.status. Остальные строки взяты из предоставленного документа. В нём соответствие группы PROCESSING/REJECTED/INACTIVE значению IN_PROGRESS отмечено как требующее подтверждения. Не считать семантику REJECTED/INACTIVE согласованной только потому, что она технически отображается одним кодом.
+То есть правится **поле `description`** (название/описание константы), а не `parameter`.
+Пример из постановки — ровно `description` константы `foreign-nob-skipped-system-codes`.
 
-В JSON Schema/OpenAPI перечисление task.status должно содержать IN_PROGRESS, DONE, NOT_FOUND. Структура колонок макета остаётся прежней, но потребитель API должен поддержать новое значение, его подпись и отображение. Это зависимость отдельной frontend-задачи; утверждать, что frontend вообще не требует изменений, нельзя. Существование NOT_FOUND не гарантирует наличия номера задачи: не выдумывать proftrackerNumber и не подставлять в него requisitionNumber.
+Кандидаты на приставку «НОБ.» — те, что относятся к НОБ/МС/Организатору/ЕПК/фону, а не к РНУ:
 
-Новые фильтры в backend-контракт не добавляются: jobId остаётся единственным входом. Возможный клиентский фильтр по статусу — отдельное продуктовое решение, а не условие выпуска читающего API. Он не должен переопределять summary задания; счётчик отфильтрованных строк при необходимости задаётся отдельно.
+| `parameter` | Текущее `description` → предлагаемое |
+|---|---|
+| `foreign-nob-skipped-system-codes` | → `НОБ.Переменная для управления списком, пропускаемых систем-источников НОБ` (пример из тикета) |
+| `load-person-relations-enabled` | → `НОБ.Запрос списков сотрудников из агрегатора при старте приложения` |
+| `quartz-jobs-settings.epk-update-enabled` | → `НОБ.Запрос ЕПК из Адаптера ЕПК (ночная проверка с последующим запросом отсутствующих ЕПК)` |
+| `integrations.nob-to-org-enabled` | → `НОБ.Отправка НОБ в Организатор расчета после получения НОБ внешних систем из топика DST.MSNDFL.CHANGE_NOB.V1` |
+| `integrations.second-sign-processing-enabled` | → `НОБ.Обработка событий второй подписи из топика hrp.app.payrolldatamarket.domain.secondsign` |
+| `quartz-jobs-settings.nob-auto-sending-enabled` | → `НОБ.Отправка НОБ Пульс в МС НДФЛ` |
+| `oss-legal-entity-requisite-processing-enabled` | → `НОБ.Обработка событий БСР из топика hrp.app.ommgm-maintenance.aggregator.domain.legal-entity-requisite` |
+| `version.load-person-relations-enabled` | → `НОБ.Версия пути Агрегатора HcmDataMart для загрузки do_person_relation: /doid/reports/tax` |
+| `version.doid-reports-tax-payrolls` | → `НОБ.Версия пути Агрегатора HcmDataMart /doid/reports/tax/payrolls` |
 
-task отсутствует именно как JSON-поле: не возвращать `task: {}`. Предоставленный контракт также не задаёт для этого случая `task: null`. Отсутствующий task не требует скрывать requisitionNumber.
+Не трогать (РНУ): `asnu_code_pulse`, `update_xml_file_id`, `data_market_not_in_app_version`,
+`xml_create_send_auto`, `ndfl_rounding`, `validation_result_sending`, `validation_run_auto`,
+`department_pao`.
 
-Если fix_status заполнен, но номер задачи ещё не известен, блок task со статусом сохраняется. В документе для proftrackerNumber сказано «пустым», но не уточнено null, пустая строка или отсутствие поля. Рекомендуется выбрать явный null и зафиксировать nullable в схеме до выпуска. Прочерк — способ отображения, а не значение backend.
+**Как реализовать:** одна `UPDATE`-миграция
+`UPDATE rnu_setting.constant_set SET description = 'НОБ.' || description WHERE parameter IN (...) AND description NOT LIKE 'НОБ.%'`
+(в обоих деревьях + cumulative). `parameter` **не менять** (иначе сломается `set-value`/код — см. §3.4).
+Окончательный перечень — согласовать с Кудряшовым (граница «что относится к РНУ»).
 
-## 7. Пустая выдача и ошибки
+---
 
-Для существующего доступного задания без прогонов или без результатов предлагается единый ответ:
+## 6. Что нужно согласовать с Кудряшовым А.С. (22238757)
 
-```json
-{
-  "summary": {
-    "failedPersons": 0,
-    "totalErrors": 0
-  },
-  "items": []
-}
-```
+1. **Точка входа механизма:** Quartz-джоба по cron (предлагается) или ручной запуск/эндпоинт?
+2. **Фильтры:** «по идентификатору записи таблицы interaction» = `interaction_code` (COMMENT в БД:
+   «Идентификатор записи таблицы interaction»), а «по типу сообщения» = `status_type` (COMMENT:
+   «Тип сообщения», значения S/E/W/I) — дубля в постановке нет. **Но** семантически «тип сообщения»
+   для человека — скорее NOB1/NOB2 (interaction_code), а status_type — это статус (SUCCESS/ERROR).
+   Стоит подтвердить у Кудряшова, что имелось в виду под «типом сообщения» (оба поля).
+3. **Формат констант:** одна JSON-константа (вариант A) или набор отдельных (вариант B)?
+4. **Граница «с определённой даты»:** `created_at >= дата` (удалять старше даты) — подтвердить.
+5. **Полный перечень `description` для приставки «НОБ.»** (§5) — что относится/не относится к РНУ.
+6. **Релиз/инкремент** для миграций (1.7.0 / 1.8.0) и место «информационной таблицы» в Confluence (§7).
+7. Связанные клоны (HRPY-35745 и др.) про «дату начисления НОБ» — отдельная ли ветка, не входит
+   ли в эту задачу (в постановке HRPY-35600 не упоминается).
 
-Это уточнение транспортного представления: фраза контракта «нулевая сводка не показывается, экран показывает заглушку» относится к отображению. Ответ API при этом должен быть определён и согласован. Пустые прогоны — 200, а не 404 и не 500.
+---
 
-Если результаты существуют и у всех выбранных отправок fix_status=NOT_FOUND, ответ не является пустым: возвращаются все результаты и их фактическая сводка.
+## 7. Где в Confluence положить «информационную таблицу»
 
-| HTTP | Условие | Код ошибки |
-|---|---|---|
-| 200 | Данные возвращены, в том числе пустой items | — |
-| 400 | Невалидный UUID jobId | INCORRECT_JOB_ID_FORMAT |
-| 400 | Нет тела/jobId, jobId=null, некорректный JSON | Существующий формат ошибки валидации; конкретное соответствие коду уточнить |
-| 403 | Нет права просмотра | UNAUTHORIZED_ERROR |
-| 404 | Задание не существует | JOB_NOT_FOUND |
+Страница-корень сервиса: **20734951666** «Реализация сервиса Payroll.ReportsTax» (space PAYROLL).
 
-Тело ошибок — действующий ApiError сервиса. Не создавать альтернативный формат. Аутентификация/неаутентифицированный запрос обрабатываются существующим механизмом платформы; новые правила этой задачей не вводятся.
+Декомпозиция (подстраницы в меню):
 
-## 8. Доступ
+- **18725831995** «РНУ НДФЛ» → `1. Спецификация на разработку` (21904786104),
+  `2. Структура данных` (20734953415) → `2 - Настроечные таблицы (схема rnu_setting)` (**21402223348**),
+  `3. Интеграционные взаимодействия` (20734953010), …
+- **22729928847** «ConfigManager — Управление настройками app-payroll-reports-tax» — таблица
+  «настройка/тип/название в ConfigManager», как включать/выключать, ссылки на стенды.
+- **21495516559** «2.3 настройки ReportsTax (основные)» — где уже есть раздел про `constant_set`.
+- **24650679834** «Автоматическая проверка расчета налога — РНУ НДФЛ», **21242480753**
+  «Логирование бизнес-данных», **24388078744** «Релизы/истории» и др.
 
-До выдачи списка и сводки проверять право пользователя на функцию и запрошенное задание согласно политике сервиса. Идентификатор задания не является сам по себе разрешением на чтение его персональных данных.
+«Соответствующий раздел» для информационной таблицы о механизме очистки `interaction_log`
+(логирование взаимодействий / настроечные константы):
+- либо в `2 - Настроечные таблицы (схема rnu_setting)` (**21402223348**) — рядом с `constant_set`,
+- либо в `Логирование бизнес-данных` (**21242480753**),
+- либо под корнем на 20734951666 (как отдельная страница/таблица).
 
-Для статистики приведена действующая политика PUZ_PAYROLL_ADMIN, PAYROLL_ADMIN в tenant Sberbank, с открытым вопросом о доступе бизнес-администратора. Для мониторинга контракт указывает 403 «нет роли», но отдельная точная политика не приведена. Предлагается переиспользовать действующую политику читающих методов по jobId до подтверждения владельцем доступа. Не расширять роли по списку видимости плитки.
+**Согласовать с Кудряшовым точное место.** В таблице отразить: `parameter` константы, назначение
+(какой фильтр: дата / тип сообщения / год), формат значения, что выключено по умолчанию, cron/способ
+запуска, пример `POST /v1/constant-set/set-value`, пример SQL.
 
-Ограничение доступа применяется к сводке и items совместно. При отказе нельзя возвращать даже счётчики отклонений чужого задания.
+---
 
-## 9. Зависимости и нефункциональные требования
+## 8. Быстрые ссылки
 
-По предоставленному документу proftracker_task_number добавляется в validation_sending_item отдельной задачей HRPY-33609, инкремент 1.7.0. Передача на стороне Validator — HRPY-33422. Эта задача читает сохранённое значение, не добавляет колонку и не изменяет Kafka-приём.
+| Что | Где |
+|---|---|
+| Jira-задача | https://jira.sberbank.ru/browse/HRPY-35600 |
+| Корень сервиса в Confluence | https://confluence.sberbank.ru/pages/viewpage.action?pageId=20734951666 |
+| Настроечные таблицы `rnu_setting` | https://confluence.sberbank.ru/pages/viewpage.action?pageId=21402223348 |
+| ConfigManager | https://confluence.sberbank.ru/pages/viewpage.action?pageId=22729928847 |
+| Настройки ReportsTax (основные) | https://confluence.sberbank.ru/pages/viewpage.action?pageId=21495516559 |
+| Логирование бизнес-данных | https://confluence.sberbank.ru/pages/viewpage.action?pageId=21242480753 |
+| РНУ НДФЛ (раздел) | https://confluence.sberbank.ru/pages/viewpage.action?pageId=18725831995 |
+| Абс. спека: interaction-log | `specification/absolut/04-interaction-log/` |
+| Абс. спека: config / переключатели | `specification/absolut/00-general/config.md` |
+| Образец задачи HRPY-32209 (переключатели) | `specification/increment/1.5.0/HRPY-32209/increment.md` |
+| Разовая очистка HRPY-34301 | `HRP-pipeline/.../v1.7.0/20261207-00-2-truncate_payroll_tables.sql` |
+| Миграции констант (v1.5.0) | `src/test/resources/db/changelog/v1.5.0/20261106-00-1-insert_process_switch_constants.sql`, `20261110-00-1-insert_constant_skipped_system_codes.sql` |
+| Миграции констант версий (v1.7.0) | `.../v1.7.0/20261210-00-1-insert_constant_set_endpoint_versions.sql` |
 
-Отмечены два риска полноты номера в источнике: событие без fix_status пропускается; обновление номера для COMPLETED блокируется. Читающая ручка не исправляет эти случаи. Если номер отсутствует в БД, API не может восстановить его из номера заявки УП.
+---
 
-Если ручка выпускается до миграции соседней задачи, нельзя выполнять запрос к отсутствующей колонке. Необходимо согласовать порядок релизов либо совместимую выдачу пустого proftrackerNumber без обращения к этой колонке. Конкретное пустое представление — вопрос §11.
+## 9. Итог (что делать по шагам)
 
-Требования к чтению:
-
-- Возвращать весь набор без пагинации/скрытого LIMIT, как указано в контракте и уточнении пользователя.
-- Не создавать отдельные запросы на каждую строку за ТН и отправкой; использовать пакетное получение/согласованные соединения.
-- Проверить выборки по validation_run.job_id, связи validation_result с прогоном, validation_sending_item.validation_result_id и ключу job_person(job_id, do_id). Новые индексы/миграции — только при выявленной необходимости отдельным согласованным изменением.
-- Не ограничивать список параметрами периода статистики, не получать денежные агрегаты rnu_income/rnu_deduction для этого экрана.
-- Ожидаемый максимальный объём отклонений и целевое время ответа не заданы. Их нужно получить для нагрузочной приёмки; SLA агрегатной статистики не является нормативом этого полного списка.
-
-## 10. Критерии приёмки backend
-
-1. POST /v1/rnu/report/errors принимает JSON с единственным обязательным jobId, query-параметры/пагинация не требуются.
-2. Результаты отбираются по связанным validation_run.job_id. Ошибки другого задания того же человека не возвращаются.
-3. Одна строка validation_result даёт один элемент items. Две записи одного personId/doId/validationCheckCode с разными id остаются двумя элементами.
-4. Поля id, validationCheckCode, doId, personId и полный message соответствуют validation_result.
-5. employeeNumber получается по паре (jobId, doId). Данные другого задания/договора не подставляются; отсутствие job_person не теряет отклонение.
-6. Номер заявки УП возвращается в requisitionNumber, номер задачи ПрофТрекера — только в task.proftrackerNumber. Значения не подменяют друг друга.
-7. COMPLETED отображается как task.status=DONE. Группа PROCESSING/REJECTED/INACTIVE проверяется по окончательно утверждённому маппингу.
-8. При fix_status=NULL или отсутствии отправки поле task отсутствует целиком; requisitionNumber не скрывается вместе с ним.
-9. При неизвестном proftrackerNumber и известном статусе блок task сохраняется; пустой номер представлен по утверждённой схеме, без символа «—» в данных.
-10. При выбранном fix_status=NOT_FOUND результат остаётся в items с task.status=NOT_FOUND и участвует в обоих счётчиках. Поле номера задачи заполняется только фактическим значением либо согласованным пустым представлением.
-11. Две ошибки человека А и одна человека Б дают totalErrors=3, failedPersons=2. Связи с отправками не увеличивают эти числа.
-12. totalErrors=items.length; failedPersons=число различных непустых personId в items. При отсутствии отображаемых ошибок оба счётчика равны нулю.
-13. Нет прогонов/результатов — 200 и согласованный пустой ответ. Нет самого задания — 404 JOB_NOT_FOUND.
-14. Невалидный UUID — 400 INCORRECT_JOB_ID_FORMAT; отсутствующее/null-поле и неверный JSON не приводят к 500.
-16. Повторный запрос при неизменных данных возвращает тот же порядок, разрешение равенства включает validation_result.id.
-17. Если для результата существуют несколько отправок, все три реквизита — fix_status, requisition_number, proftracker_task_number — берутся из одной выбранной по утверждённому правилу отправки. Не выбирать MAX номера и MAX статуса независимо.
-18. Строки с ведущими нулями не преобразуются в числовые значения, message не обрезается.
-19. Вызов не меняет таблицы и статусы, не отправляет сообщения в Kafka и не инициирует создание задач.
-20. Для job.status=DONE, одного набора прогонов и одинакового состояния данных failedPersons совпадает со statistics.persons.failed; дополнительного исключения NOT_FOUND нет. Различие правил для незавершённых заданий проверяется отдельно по согласованному решению.
-21. У человека А есть IN_PROGRESS и NOT_FOUND, у человека Б — только NOT_FOUND: totalErrors=3, failedPersons=2, items содержит три результата.
-22. При наличии только результатов с NOT_FOUND список не пуст, totalErrors равен числу результатов, failedPersons — числу различных непустых personId.
-23. Изменение только fix_status на NOT_FOUND не удаляет результат и не меняет счётчики. Подтверждена поддержка третьего значения enum потребителем API.
-
-## 11. Осталось уточнить
-
-| Приоритет | Вопрос | Зачем |
-|---|---|---|
-| Блокирует однозначную выборку | Сколько validation_sending_item может относиться к одному validation_result_id? Если несколько — как выбрать актуальную отправку? | Иначе неоднозначны строка, статус и оба номера; возможен fan-out |
-| Требует согласования изменения контракта | Принять вариант C: сохранять NOT_FOUND и расширить task.status; уточнить точное значение NOT_FOUND и согласовать поддержку потребителем | Проект изменяет правило исходного контракта; семантика статуса не описана |
-| Требует решения по сопоставимости экранов | Должны ли совпадать счётчики для job.status!=DONE? | Статистика возвращает нули, мониторинг такого ограничения не задаёт; вариант C не устраняет это различие |
-| Требует бизнес-подтверждения | Утверждены ли PROCESSING/REJECTED/INACTIVE → IN_PROGRESS? | Сам контракт помечает маппинг неподтверждённым |
-| Блокирует точную сериализацию | Как представлять пустой proftrackerNumber: null, отсутствие поля или пустая строка? Каковы nullable остальных полей? | «Пустым» недостаточно для JSON-контракта |
-| Требует фиксации | Для пустой выдачи принимаем summary с нулями и items=[]? | В документе явно указан UI-результат, но нет полного JSON пустого ответа |
-| Блокирует выпуск по доступу | Подтвердить политику мониторинга и доступ БА | Точный action приведён для статистики, вопрос ролей открыт |
-| Требует фиксации | Ключи сортировки до id; коды ошибок отсутствующего jobId/невалидного JSON | Нужен однозначный контракт и приёмка |
-| Для нагрузочной приёмки | Максимальный объём и норматив времени ответа, порядок релизов зависимости номера | Ответ без пагинации, колонка номера вводится отдельно |
-
-Scope и метод API больше не являются открытыми вопросами: один jobId в body, POST, полный ответ без фильтров и пагинации. Документ не включает frontend-работы и не изменяет согласованный API статистики без отдельного решения.
+1. Согласовать с Кудряшовым пункты §6 (точка входа, формат констант, толкование «идентификатор
+   записи interaction», перечень «НОБ.», релиз, место в Confluence).
+2. Добавить константы очистки в `rnu_setting.constant_set` (миграция в обоих деревьях, пустые
+   значения, `ON CONFLICT DO NOTHING`) + константы в `GlobalConstants`.
+3. Реализовать `DELETE`-метод в `InteractionLogCustomRepository` c фильтрами
+   (`created_at` / `interaction_code` / `year`, опционально `epk_id`/`request_id`).
+4. Реализовать `InteractionLogCleanupJob extends AbstractJob` (cron из `application.yml`,
+   чтение констант через `ConstantSetService`, fail-closed, батч/логирование).
+5. Обновить `description` нужных констант приставкой «НОБ.» (одна UPDATE-миграция).
+6. Актуализировать `specification/absolut/04-interaction-log/*` и `00-general/config.md`.
+7. Создать «информационную таблицу» в Confluence в согласованном разделе (§7) — и поправить
+   существующую таблицу `constant_set` на странице 21495516559 по актуальному списку §3.4
+   (устранить расхождения из §3.5: значения `validation_run_auto`/`ndfl_rounding`, удалить
+   `rnu_ndfl_launch_v2`, добавить 10 отсутствующих констант).
+8. Тесты: `InteractionLogCleanupJobTest`, при новой логике — `ConstantSetServiceImplTest`;
+   `MainTableNameEnumConsistencyTest` не должен падать; прогон `mvn test`.
