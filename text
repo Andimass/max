@@ -1,457 +1,48 @@
-# HRPY-35600 — «SA. Очистка interaction_log»: досье для самостоятельной реализации
+# HRPY-35600. Добавить выборочную очистку interaction_log и префикс «НОБ.» к описаниям констант
 
-Собрано 23.12.2026, уточнено 24.12.2026. Источники: Jira HRPY-35600 (включая историю изменений),
-Confluence `Реализация сервиса Payroll.ReportsTax` (pageId **20734951666**) и её подстраницы,
-код `app-payroll-reports-tax`, миграции Liquibase, абсолютная спецификация `specification/absolut`.
+## Очистка журнала
 
-**Проверено дополнительно 24.12.2026:**
-- COMMENT'ы БД к `interaction_log` (миграции `20250211-00-1`, `20250311-00-2`): `interaction_code` =
-  «Идентификатор записи таблицы interaction», `status_type` = «Тип сообщения» (см. §4.2);
-- миграции `HRP-pipeline/.../v1.7.0/` — актуальный список (13 файлов), новых констант, кроме
-  `20261210-00-1-insert_constant_set_endpoint_versions.sql`, нет; `20261127-00-1-update_constant_set_enable_nob_auto_sending.sql`
-  переключает `quartz-jobs-settings.nob-auto-sending-enabled` в `'true'`;
-- в Confluence раздел про `constant_set` (на странице «2.3 настройки ReportsTax») **есть только
-  описание колонок** (`parameter`, `value`, `description`, пример `asnu_code_pulse`);
-  **механизм очистки в Confluence не описан** — «информационную таблицу» создаём с нуля;
-- **на `main.interaction_log` нет ни одного индекса** (проверено по всем миграциям) → `DELETE`
-  пойдёт seq scan; при реализации нужен индекс и/или батчи `LIMIT` (§4.5);
-- страница Confluence `21242480753` «Логирование бизнес-данных» — про BusinessLog, `interaction_log`
-  там не упоминается, к задаче не относится (§4.5);
-- **сверка Confluence (21495516559, раздел `constant_set`) с кодом и миграциями**: 10 из 17
-  актуальных констант в Confluence отсутствуют, `validation_run_auto` и `ndfl_rounding` указаны
-  с неверными значениями, `rnu_ndfl_launch_v2` удалена — подробности и таблица в §3.5;
-- **в Confluence про `interaction_log` нет ни одного упоминания** — структуру таблицы даём
-  из миграций (§2.2), механизм очистки описывается впервые (§7).
+В Payroll.ReportsTax добавить удаление записей из `main.interaction_log` по настраиваемому расписанию. Перед каждым запуском считывать параметры из `rnu_setting.constant_set`. Изменение значений доступно через действующий метод `POST /api/v1/constant-set/set-value` с правом `PUZ_PAYROLL_ADMIN`.
 
----
+Добавить в `rnu_setting.constant_set` пять констант. При первом создании оставить значения пустыми. По умолчанию очистка выключена.
 
-## 1. Постановка задачи (дословно из Jira, версия на 23.12.2026)
-
-> Проработать механизм очистки через константы в таблице constant_set
->
-> Необходимо обеспечить возможность очистки таблицы с определенной даты, по типу сообщения,
-> идентификатору записи таблицы interaction, году.
->
-> Создать информационную таблицу в confluence в соответствующем разделе.
->
-> Вариант реализации согласовать с ~22238757 *(Кудряшов Андрей Сергеевич)*
->
-> Так же, в рамках этой задачи, к названию констант (описанию) в таблице constant_set относящихся
-> к учету НОБ, отправке в МС, Организатор расчета, запросу ЕПК и пр. фоновым процессам, не
-> относящихся к РНУ, добавить приставку "НОБ" в начале.
-> Например: НОБ.Переменная для управления списком, пропускаемых систем-источников
-
-**Метаданные тикета:**
-
-| Поле | Значение |
-|---|---|
-| Тип | Task (SA) |
-| Статус | In Progress |
-| Приоритет | Minor |
-| Исполнитель | Масюкевич Андрей Дмитриевич |
-| Автор / согласующий | Кудряшов Андрей Сергеевич (`22238757`) |
-| Метки | `SDD` |
-| Создана | 22.12.2026, 11:34 |
-| Epic Link | HRPY-28143 |
-
-**Важно про историю тикета.** HRPY-35600 — клон HRPY-34481, и изначально в нём была фронтовая
-постановка («FRONT. Просмотр РНУ НДФЛ из журнала планировщика» / «Java», «Необходимо реализовать
-переход из журнала формирования отчетности в просмотр РНУ НДФЛ»), которую 23.12.2026 полностью
-заменили на текущую постановку про очистку `interaction_log` (summary стал «SA. Очистка
-interaction_log», метки `SDD`). Ссылки на остатки старого описания в задачах-клонах (напр.
-HRPY-35745 «Заполнение даты начисления + эндпоинты для фронта») к этой задаче **не относятся** —
-это отдельная ветка работ.
-
-**Требование «создать информационную таблицу в Confluence в соответствующем разделе»** —
-информационная таблица о созданном механизме очистки (какие константы, что чем управляют,
-как запускать) должна быть добавлена в раздел сервиса на странице 20734951666 (см. §7).
-
----
-
-## 2. Что такое `interaction_log` сегодня
-
-### 2.1. Назначение
-
-Таблица `main.interaction_log` — журнал (лог) взаимодействий сервиса с внешними системами
-(логика НОБ ↔ Мастер-система). Наполняется в двух потоках:
-
-| Поток | `interaction_code` | Кто пишет | Что фиксируется |
-|---|---|---|---|
-| Входящие НОБ (внешних систем) | `NOB1` | `NobLoggingService` | шаги обработки пакета НОБ из `DST.MSNDFL.CHANGE_NOB.V1`: валидационные ошибки по пакету, статус `clientData`, сообщения по сотрудникам |
-| Исходящие НОБ Пульс в МС | `NOB2` | `InteractionLogNob2Service` | запись №1 — факт отправки пакета (`logSent`), запись №2 — ответ пакета + поперационные записи (`logReply`) |
-
-`NOB3` существует в enum `interaction_code_enum` (добавлен миграцией `20250311-00-2`), но
-в разобранной бизнес-логике не используется.
-
-### 2.2. Схема таблицы (актуальная)
-
-Миграции: `20250211-00-1-create_initial_tables.sql` (первичная),
-`20260929-00-1-alter_interaction_log_request_id_to_uuid.sql` (request_id BIGINT → UUID),
-`20261007-00-1-alter_interaction_log_add_system_code_payroll_id.sql` (+`system_code`, `payroll_id`).
-
-| Колонка | Тип | Nullable | Смысл |
-|---|---|---|---|
-| `id` | UUID | NOT NULL, PK | Идентификатор записи (`gen_random_uuid()`) |
-| `epk_id` | BIGINT | да | ЕПК (Единый профиль клиента); для NOB1 — `masterEpkId` |
-| `interaction_code` | enum `interaction_code_enum` | NOT NULL, FK → `interaction.code` | `NOB1` / `NOB2` / `NOB3` — **тип сообщения** |
-| `year` | SMALLINT | да | Год НОБ |
-| `request_id` | UUID | да | Идентификатор запроса (`rq_uuid` пакета НОБ, NOB2); для NOB1 — NULL |
-| `base_type` | enum `base_type_enum` | да | Базовый тип: `GENERAL` / `BENEFITS` / `INVEST` |
-| `status_type` | enum `message_type_enum` | NOT NULL | Тип статуса: `S` SUCCESS, `E` ERROR, `W` WARNING, `I` INFO |
-| `status_code` | SMALLINT | да | Числовой код статуса (0 — успех; 0..4 — успешный ответ МС) |
-| `status_text` | TEXT | да | Текст статуса (`'Отправлено в МС'`, `'Успешно обработано'`, `error_message`) |
-| `created_at` | TIMESTAMP | NOT NULL | Время записи (единое на группу размноженных строк) |
-| `system_code` | VARCHAR(10) | да | Код внешней системы-источника НОБ (поток NOB1) |
-| `payroll_id` | UUID | да | Ключ сотрудника (`main.payroll_person`) (поток NOB1) |
-
-Справочник типов сообщений — таблица `main.interaction` (`code` PK, `description`), с ней
-`interaction_log.interaction_code` связана внешним ключом `interaction_log_interaction_fk`.
-
-> Для требования «очистка … по возможным статусам» поле — это **`status_type`** (S/E/W/I).
-> Для «по типу сообщения» — **`interaction_code`** (NOB1/NOB2/NOB3).
-
-### 2.3. Представление BI
-
-`biview_main.interaction_log` пересоздаётся миграцией `20261007-00-1` и содержит проекцию:
-`id, epk_id, interaction_code, year, request_id, base_type, status_code, status_text, created_at,
-status_type, system_code, payroll_id`. При изменении состава колонок таблицы представление
-надо пересоздать (`DROP VIEW` → `ALTER` → `CREATE OR REPLACE VIEW`) — как уже делалось.
-
-### 2.4. Доступ к таблице через API
-
-- `GET /api/v1/log?dateTime=…&code=NOB1|NOB2&personId=…` — `InteractionLogController`,
-  `InteractionLogService.getLogs`, право `PUZ_PAYROLL_ADMIN`. Это **только чтение** логов по
-  моменту создания записи `employee_foreign_nob`; ручки очистки сейчас нет.
-- `interaction_log` входит в белый список выгрузки таблиц схемы `main` (`MainTableNameEnum.INTERACTION_LOG`,
-  `SUPPORTED`), период отбора — по `created_at` в полуинтервале `[:from, :to+1 день)`.
-
-### 2.5. Репозитории и сущность
-
-- `entity/InteractionLog.java` (Spring Data JDBC, `@Table("interaction_log")`).
-- `repository/InteractionLogRepository.java` — `findAll()`, `findByDateTimeAndCodeAndPersonId(...)`.
-- `repository/custom/InteractionLogCustomRepository.java` + `impl/InteractionLogCustomRepositoryImpl.java` —
-  `saveAll(List<InteractionLog>)` — batch INSERT всех 12 колонок через `JdbcTemplate`/`BatchPreparedStatementSetter`.
-
----
-
-## 3. Что такое `constant_set` и как с ним работать
-
-### 3.1. Таблица
-
-`rnu_setting.constant_set` — справочник констант и опций:
-
-| Колонка | Тип | Смысл |
+| Параметр | Назначение | Допустимые значения и правила отбора |
 |---|---|---|
-| `parameter` | PK | Наименование параметра |
-| `value` | — | Значение |
-| `description` | text | Описание (добавлено миграцией `20260714-00-1`, оттуда же `TRUNCATE` и повторное заполнение) |
+| `interaction_log_cleanup_enabled` | Включение очистки | `true` — включить, `false` или пустое значение — выключить |
+| `interaction_log_cleanup_from` | Дата создания записи | Дата в формате ГГГГ-ММ-ДД. Отбирать записи по `created_at` с начала указанного дня включительно |
+| `interaction_log_cleanup_status_type` | Тип сообщения | Одно значение `status_type` — S (успех), E (ошибка), W (предупреждение) или I (информация) |
+| `interaction_log_cleanup_interaction_code` | Идентификатор записи справочника `main.interaction` | Отбирать по `interaction_code`. Допустимы NOB1, NOB2 и NOB3 |
+| `interaction_log_cleanup_year` | Год НОБ | Четырёхзначный год из поля `year`. При заданном годе сохранять записи с незаполненным `year` |
 
-Отдельное представление `biview_rnu_setting.constant_set` (`parameter`, `value`, `description`).
+При включённой очистке удалять записи, которые соответствуют всем заполненным фильтрам одновременно. Достаточно одного фильтра. Пока очистка включена, под отбор при следующем запуске попадают и новые записи, соответствующие условиям.
 
-### 3.2. Как читаются/пишутся константы в коде
+Пропускать очистку, если она выключена, отсутствует переключатель, все фильтры пусты или хотя бы одно заданное значение некорректно. В журнале приложения фиксировать количество удалённых записей или причину пропуска запуска.
 
-- `repository/custom/impl/ConstantSetCustomRepositoryImpl.java`:
-  - `getValueByParameter(parameter)` — `queryForObject` (бросает `EmptyResultDataAccessException`,
-    если строки нет);
-  - `findValueByParameter(parameter)` — `queryForList` → `stream().filter(Objects::nonNull).findFirst()`
-    (**без исключения**, `Optional<String>`);
-  - `setValueForParameter(parameter, value)` — `UPDATE … SET value=? WHERE parameter=?`, возвращает
-    число обновлённых строк; при 0 → `ApiException(CONSTANT_SET_PARAMETER_NOT_FOUND)` (404).
-- `service/rnu_ndfl/impl/ConstantSetServiceImpl.java`:
-  - `getValueByParameter`, `findValueByParameter`, `setValueForParameter`;
-  - **`isProcessEnabled(parameter)`** — таблица истинности переключателей: включено, если
-    `value` непустое после `trim` и не равно `false` без учёта регистра; пусто / NULL / нет строки —
-    выключено (**fail-closed**). Это стиль для новых флагов процессов.
+## Описания констант НОБ
 
-### 3.3. Как ставить/менять константы извне
+Для перечисленных констант в `rnu_setting.constant_set` добавить в начало `description` префикс **НОБ.** без пробела после точки. Сохранить исходный текст описания, `parameter` и `value`. Если префикс уже есть, повторно его не добавлять.
 
-- REST: `POST /api/v1/constant-set/set-value` (`rnu_setting.yml`, `RnuSettingController`, право
-  `PUZ_PAYROLL_ADMIN`), тело `ConstantSetRequest { parameter, value }`. Обновляет **только
-  существующий** `parameter`; иначе `404 CONSTANT_SET_PARAMETER_NOT_FOUND`.
-- Ручные SQL-миграции `INSERT INTO constant_set (parameter, value, description) … ON CONFLICT
-  (parameter) DO NOTHING;` — так заводятся новые константы.
-- Чтение в рантайме — без кэша, переключение применяется со следующего обращения.
-
-### 3.4. Все константы `constant_set` на 23.12.2026 (из миграций)
-
-Собраны из `src/test/resources/db/changelog/**` (то же что `HRP-pipeline/.../dbscripts/liquibase/**`).
-
-| `parameter` | `value` по умолчанию | `description` (как в БД) | Тип | Требует приставки «НОБ.»? |
-|---|---|---|---|---|
-| `asnu_code_pulse` | `1000` | Код АСНУ. Используется в теге «КодАС» XML файла для отправки в ФП НДФЛ | РНУ | нет |
-| `update_xml_file_id` | `X` | Заполнение значения xml_file_id.person_id_xml при создании XML… (тестирование) | РНУ/тест | нет |
-| `data_market_not_in_app_version` | `SAP.HIST, SAP.PILOT` | Значение атрибута notInAppVersion в датасете defaultReportTaxRnuQuarterRep… | РНУ | нет |
-| `xml_create_send_auto` | `` | При включенной опции формирование XML файла и отправка в ФП НДФЛ выполняется автоматически | РНУ | нет |
-| `ndfl_rounding` | `1` | Допустимое расхождение при округлении налогов. Используется при валидации | РНУ | нет |
-| `validation_result_sending` | `X` | При включенной опции выполняется автоматическая отправка результатов проверок РНУ НДФЛ в сервис Валидация | РНУ | нет |
-| `validation_run_auto` | `` | При включенной опции выполняется автоматический запуск проверок РНУ НДФЛ | РНУ | нет |
-| `department_pao` | `38` | Департамент, по которому запрашиваются данные в агрегатор… если отчёт по компании companyId = PAOSberbank | РНУ | нет |
-| `version.load-person-relations-enabled` | `v2` | Версия пути Агрегатора HcmDataMart для загрузки do_person_relation: /doid/reports/tax | фон/НОБ | **да** |
-| `version.doid-reports-tax-payrolls` | `v3` | Версия пути Агрегатора HcmDataMart /doid/reports/tax/payrolls | фон/НОБ | **да** |
-| `load-person-relations-enabled` | `` | Запрос списков сотрудников из агрегатора при старте приложения | фон/НОБ | **да** |
-| `quartz-jobs-settings.epk-update-enabled` | `` | Запрос ЕПК из Адаптера ЕПК (ночная проверка с последующим запросом отсутствующих ЕПК) | фон/ЕПК | **да** |
-| `integrations.nob-to-org-enabled` | `` | Отправка НОБ в Организатор расчета после получения НОБ внешних систем из топика DST.MSNDFL.CHANGE_NOB.V1 | фон/НОБ | **да** |
-| `integrations.second-sign-processing-enabled` | `` | Обработка событий второй подписи из топика hrp.app.payrolldatamarket.domain.secondsign | фон | **да** |
-| `quartz-jobs-settings.nob-auto-sending-enabled` | `` | Отправка НОБ Пульс в МС НДФЛ | фон/НОБ | **да** |
-| `oss-legal-entity-requisite-processing-enabled` | `` | Обработка событий БСР из топика hrp.app.ommgm-maintenance.aggregator.domain.legal-entity-requisite | фон | **да** |
-| `foreign-nob-skipped-system-codes` | `HR` | Переменная для управления списком, пропускаемых систем-источников НОБ | фон/НОБ | **да** |
-
-> Имена `parameter` шести переключателей фоновых процессов (HRPY-32209) специально сделаны
-> равными названиям настроек Config Manager (с префиксами `integrations.` / `quartz-jobs-settings.`),
-> т.к. `POST /v1/constant-set/set-value` работает только по существующему `parameter`.
-> Переименовывать **`parameter`** этих строк нельзя без ломки API и кода — приставка «НОБ.»
-> относится к **названию (описанию)**, см. §5.
-
-### 3.5. Сверка Confluence ↔ код: что расходится (24.12.2026)
-
-Сверял страницу Confluence «2.3 настройки ReportsTax (основные)» (pageId **21495516559**, раздел
-`constant_set`) с фактическими миграциями и кодом. Расхождения:
-
-| Константа | В Confluence | В коде/миграциях (актуально) | Что ещё |
-|---|---|---|---|
-| `validation_run_auto` | `value = X` | `value = ''` (миграция `20261001-00-1`) | в Confluence неверное значение |
-| `ndfl_rounding` | `value = 1,5` | `value = 1` (миграция `20260914-00-1`) | в Confluence устаревшее значение |
-| `rnu_ndfl_launch_v2` | есть в таблице (зачёркнута) | **удалена** миграцией `20261105-00-1` (HRPY-29316) | строки в БД нет |
-| `xml_create_send_auto` | `value = ''` (описание) | `''` после `20260714-00-1`; ранее было `X` (миграция `20260317-00-1`), UAT-миграция ставит `null` | совпадает |
-| `department_pao` | — (нет строки) | `value = 38` (миграция `20260806-00-1`) | **в Confluence отсутствует** |
-| `version.load-person-relations-enabled` | — (нет строки) | `v2` (миграция `20261210-00-1`, HRPY-34668) | **в Confluence отсутствует** |
-| `version.doid-reports-tax-payrolls` | — (нет строки) | `v3` (миграция `20261210-00-1`) | **в Confluence отсутствует** |
-| 6 переключателей фоновых процессов (HRPY-32209) + `foreign-nob-skipped-system-codes` | — (нет строк) | добавлены миграциями `v1.5.0/20261106-00-1` и `20261110-00-1` | **в Confluence отсутствуют** |
-
-**Дополнительно:**
-- В Confluence `constant_set` описана только структура + пример `asnu_code_pulse`; текущий
-  раздел **не содержит** 10 из 17 актуальных констант (6 флагов, версии путей, `department_pao`,
-  `foreign-nob-skipped-system-codes`).
-- В Confluence нет `description` про `validation_run_auto` как переключателя — там он указан
-  с `X`, хотя в коде по умолчанию пусто (fail-closed по `isProcessEnabled`).
-- **Про `interaction_log` в Confluence нет вообще** (ни на странице настроек, ни на странице
-  «Структура данных» — там только вложения DBML); механизм очистки будет описан впервые.
-- **`ndfl_rounding` описан как «1,5»** (запятая) — в БД строка `'1'`.
-
-**Вывод:** информационную таблицу в Confluence нужно заполнить по актуальному списку из §3.4
-(17 констант), а не копировать существующую таблицу со страницы 21495516559.
-
----
-
-## 4. Реализация требования «очистка через константы в constant_set»
-
-### 4.1. Что уже есть как фон
-
-- Разовая очистка (не механизм) — миграция `v1.7.0/20261207-00-2-truncate_payroll_tables.sql`
-  (HRPY-34301): `TRUNCATE TABLE main.interaction_log;` в составе `payroll_person`,
-  `epk_person_relation`, `employee_foreign_nob`, `interaction_log`.
-- Шесть флагов фоновых процессов в `constant_set` (HRPY-32209) — образец, как добавлять
-  управляемые константой процессы: миграция `v1.5.0/20261106-00-1-insert_process_switch_constants.sql`,
-  чтение через `ConstantSetService.isProcessEnabled`, **все значения пустые (fail-closed)**.
-- Cron-задачи Quartz: `QuartzRegisterStartJob` регистрирует все бины `AbstractJob` по cron из
-  `@Value("${scheduler.<...>.cron}")`; решение о выполнении принимается в `executeJob` (можно
-  держать за константой, как в `EmployeePyNobJob`, `SetMatchBetweenDoPersonAndEpkPersonJob`).
-- Существующие cron-конфиги в `application.yml`: `scheduler.xml-file-processing.cron`,
-  `scheduler.nob-request.cron`, а также cron в `EmployeePyNobJob`, `NobRequestTimeoutJob` и др.
-- Право администратора: `Actions.PUZ_PAYROLL_ADMIN`
-
-### 4.2. Что требуется реализовать (требования из постановки)
-
-Механизм очистки `main.interaction_log`, управляемый **константами в `rnu_setting.constant_set`**,
-с фильтрами (все — независимые, опциональные):
-
-1. **с определённой даты** — по `created_at`;
-2. **по типу сообщения** — по `status_type` (`S`/`E`/`W`/`I`) *(т.к. COMMENT в БД к `status_type`
-   буквально «Тип сообщения»)*;
-3. **по идентификатору записи таблицы interaction** — по `interaction_code` (COMMENT в БД к этой
-   колонке буквально «Идентификатор записи таблицы interaction» → это `NOB1`/`NOB2`/`NOB3`);
-4. **по году** — по `year`.
-
-> **НОВОЕ (уточнено 24.12.2026 по COMMENT'ам в миграции `20250211-00-1-create_initial_tables.sql`):**
-> `COMMENT ON COLUMN interaction_log.interaction_code IS 'Идентификатор записи таблицы interaction'`,
-> `COMMENT ON COLUMN interaction_log.status_type IS 'Тип сообщения'` (миграция `20250311-00-2`).
-> То есть «тип сообщения» и «идентификатор записи таблицы interaction» — это **разные** колонки
-> (`status_type` и `interaction_code`), дубля в постановке нет. Вопрос из §6 п.2 закрыт:
-> `interaction_code` = ссылка на справочник `interaction.code` = `NOB1/NOB2/NOB3`.
-
-### 4.3. Предлагаемое решение (согласовать с 22238757)
-
-Константа-ключ `interaction_log_cleanup` со значением в формате фильтра (или несколько констант
-под каждый фильтр). Два рабочих варианта на выбор:
-
-**Вариант A — одна константа с JSON-фильтром:**
-
-`parameter = 'interaction_log_cleanup'`, `value = '{"before":"2025-01-01","interactionCode":"NOB1","year":2024}'`
-(фильтры опциональны; пустое значение/нет строки — очистка выключена).
-
-**Вариант B — отдельные константы-фильтры:**
-
-| `parameter` | Назначение |
+| Назначение | Параметры |
 |---|---|
-| `interaction_log_cleanup_enabled` | переключатель (по `isProcessEnabled`) |
-| `interaction_log_cleanup_from` | дата, с которой удалять (`created_at >=`) |
-| `interaction_log_cleanup_interaction_code` | тип сообщения (`NOB1`/`NOB2`/`NOB3`) |
-| `interaction_log_cleanup_year` | год (`year =`) |
+| Исключение систем-источников НОБ | `foreign-nob-skipped-system-codes` |
+| Загрузка списков сотрудников | `load-person-relations-enabled` |
+| Запрос ЕПК | `quartz-jobs-settings.epk-update-enabled` |
+| Отправка НОБ в Организатор расчёта | `integrations.nob-to-org-enabled` |
+| Обработка второй подписи | `integrations.second-sign-processing-enabled` |
+| Отправка НОБ Пульс в МС НДФЛ | `quartz-jobs-settings.nob-auto-sending-enabled` |
+| Обработка событий БСР | `oss-legal-entity-requisite-processing-enabled` |
+| Версии методов Агрегатора | `version.load-person-relations-enabled`, `version.doid-reports-tax-payrolls` |
 
-(для п.3 «по идентификатору записи таблицы interaction» — либо использовать `interaction_code`,
-либо добавить `interaction_log_cleanup_epk_id`/`request_id` — согласовать.)
+## Критерии приёмки
 
-Исполнитель механизма — **Quartz-джоба** (новый `InteractionLogCleanupJob extends AbstractJob`),
-cron из `application.yml` (напр. `scheduler.interaction-log-cleanup.cron`, раз в сутки/ночь),
-который: проверяет `isProcessEnabled`/наличие значения → собирает `DELETE FROM main.interaction_log
-WHERE <фильтры>` (через `JdbcTemplate`, с ограничением батча/`LIMIT`, чтобы не блокировать таблицу)
-→ логирует число удалённых строк. Альтернатива по cron — не запускать, а триггерить вручную
-(`DELETE`-метод в `InteractionLogCustomRepository` + эндпоинт админа `PUZ_PAYROLL_ADMIN`), если
-согласуют ручной запуск.
+1. После установки очистка выключена. Изменённые настройки применяются при следующем запуске без перезапуска сервиса.
+2. Если очистка включена и задан только год НОБ 2025, удаляются записи за этот год независимо от даты создания. Записи за другие годы и без года сохраняются.
+3. При одновременном выборе даты 01.01.2026, типа E, кода NOB2 и года НОБ 2025 удаляются только ошибки NOB2 за 2025 год, зарегистрированные с 1 января 2026 года включительно. Записи за 31 декабря 2025 года сохраняются.
+4. Если вместе с допустимым кодом NOB2 указан неизвестный тип сообщения, весь запуск пропускается. При пустых фильтрах журнал также сохраняется целиком.
+5. После повторного применения изменений у девяти перечисленных констант префикс «НОБ.» встречается в начале описания ровно один раз. Настройки РНУ сохраняются без изменений.
 
-**Миграция (`INSERT INTO rnu_setting.constant_set …`)** — завести новые константы с пустым `value`
-(выключено по умолчанию), `ON CONFLICT (parameter) DO NOTHING`.
-**Не забыть:** миграцию добавить в **оба** дерева (`src/test/resources/db/changelog/...` и
-`HRP-pipeline/app-payroll-reports-tax/dbscripts/liquibase/reportstax/sql/app/...`), обновить
-`changelog-vX.Y.Z-cumulative.yml`.
-Версия релиза — текущий инкремент `1.7.0` или следующий — уточнить у Кудряшова.
+## Документация и согласование
 
-### 4.4. Точки кода, которые надо будет тронуть
+В разделе `constant_set` на странице [«2.3 Настройки ReportsTax»](https://confluence.sberbank.ru/pages/viewpage.action?pageId=21495516559) разместить таблицу параметров очистки, указать значения по умолчанию, расписание, порядок включения и пример совместного применения фильтров. Актуализировать описание журнала и настроек в спецификации сервиса.
 
-| Файл | Зачем |
-|---|---|
-| `src/main/java/.../util/GlobalConstants.java` | новые константы `parameter` |
-| `src/main/java/.../repository/custom/InteractionLogCustomRepository.java` (+`impl/`) | метод `delete(...)` с фильтрами (`JdbcTemplate`) |
-| `src/main/java/.../config/quartz/job/impl/InteractionLogCleanupJob.java` (новый) | джоба по `AbstractJob`, cron |
-| `src/main/resources/application.yml` | cron очистки |
-| `.../db/changelog/.../insert_*constant_set*.sql` + cumulative | миграция новых констант |
-| `specification/absolut/04-interaction-log/*` и `00-general/config.md` | актуализация абсолютной спецификации |
-| Confluence pageId 20734951666 → «информационная таблица» (см. §7) | документация механизма |
-
-### 4.5. Что проверить в реализации (риски)
-
-- **Индексов на `interaction_log` НЕТ** (проверено 24.12.2026 по всем миграциям `v1.0.0`–`v1.7.0`:
-  ни одного `CREATE INDEX` на таблицу; в `v1.7.0/20261208-00-1-create_optimization_indexes.sql`
-  индексы созданы только для `rnu_data`, `outbox_business_log`, `payroll_person`). `DELETE` по
-  `created_at`/`year`/`interaction_code` пойдёт seq scan → на больших объёмах блокировка/долгий
-  лок. **При реализации добавить индекс** (напр. `idx_interaction_log_created_at`,
-  `(created_at)`, при необходимости `(interaction_code, year)`) и/или удалять батчами `LIMIT`.
-- **Связанные страницы Confluence:** `21242480753` «Логирование бизнес-данных» — это про сервис
-  **BusinessLog** (журналирование изменений бизнес-данных: `employee_foreign_nob`,
-  `orgcalc_tax_setting` и др.), **`interaction_log` там не упоминается** — к очистке
-  `interaction_log` отношения не имеет, как источник не нужен.
-- **FK:** на `interaction_log` внешних FK нет (кроме ссылки `interaction_code` → `interaction.code`
-  в обратную сторону), CASCADE не нужен — подтверждено в `20261207-00-2-truncate_payroll_tables.sql`.
-- **`biview_main.interaction_log`** — представление переживёт `DELETE` (это не DDL).
-- **Fail-closed**: пустая константа → ничего не удаляется (как у переключателей HRPY-32209).
-- **Тип `parameter`:** API `set-value` обновляет только существующий `parameter` → миграция
-  обязательна.
-
----
-
-## 5. Второе требование: приставка «НОБ.» к названиям (описаниям) констант
-
-> «к названию констант (описанию) в таблице constant_set относящихся к учету НОБ, отправке в МС,
-> Организатор расчета, запросу ЕПК и пр. фоновым процессам, не относящихся к РНУ, добавить приставку
-> "НОБ" в начале. Например: **НОБ.Переменная для управления списком, пропускаемых систем-источников**»
-
-То есть правится **поле `description`** (название/описание константы), а не `parameter`.
-Пример из постановки — ровно `description` константы `foreign-nob-skipped-system-codes`.
-
-Кандидаты на приставку «НОБ.» — те, что относятся к НОБ/МС/Организатору/ЕПК/фону, а не к РНУ:
-
-| `parameter` | Текущее `description` → предлагаемое |
-|---|---|
-| `foreign-nob-skipped-system-codes` | → `НОБ.Переменная для управления списком, пропускаемых систем-источников НОБ` (пример из тикета) |
-| `load-person-relations-enabled` | → `НОБ.Запрос списков сотрудников из агрегатора при старте приложения` |
-| `quartz-jobs-settings.epk-update-enabled` | → `НОБ.Запрос ЕПК из Адаптера ЕПК (ночная проверка с последующим запросом отсутствующих ЕПК)` |
-| `integrations.nob-to-org-enabled` | → `НОБ.Отправка НОБ в Организатор расчета после получения НОБ внешних систем из топика DST.MSNDFL.CHANGE_NOB.V1` |
-| `integrations.second-sign-processing-enabled` | → `НОБ.Обработка событий второй подписи из топика hrp.app.payrolldatamarket.domain.secondsign` |
-| `quartz-jobs-settings.nob-auto-sending-enabled` | → `НОБ.Отправка НОБ Пульс в МС НДФЛ` |
-| `oss-legal-entity-requisite-processing-enabled` | → `НОБ.Обработка событий БСР из топика hrp.app.ommgm-maintenance.aggregator.domain.legal-entity-requisite` |
-| `version.load-person-relations-enabled` | → `НОБ.Версия пути Агрегатора HcmDataMart для загрузки do_person_relation: /doid/reports/tax` |
-| `version.doid-reports-tax-payrolls` | → `НОБ.Версия пути Агрегатора HcmDataMart /doid/reports/tax/payrolls` |
-
-Не трогать (РНУ): `asnu_code_pulse`, `update_xml_file_id`, `data_market_not_in_app_version`,
-`xml_create_send_auto`, `ndfl_rounding`, `validation_result_sending`, `validation_run_auto`,
-`department_pao`.
-
-**Как реализовать:** одна `UPDATE`-миграция
-`UPDATE rnu_setting.constant_set SET description = 'НОБ.' || description WHERE parameter IN (...) AND description NOT LIKE 'НОБ.%'`
-(в обоих деревьях + cumulative). `parameter` **не менять** (иначе сломается `set-value`/код — см. §3.4).
-Окончательный перечень — согласовать с Кудряшовым (граница «что относится к РНУ»).
-
----
-
-## 6. Что нужно согласовать с Кудряшовым А.С. (22238757)
-
-1. **Точка входа механизма:** Quartz-джоба по cron (предлагается) или ручной запуск/эндпоинт?
-2. **Фильтры:** «по идентификатору записи таблицы interaction» = `interaction_code` (COMMENT в БД:
-   «Идентификатор записи таблицы interaction»), а «по типу сообщения» = `status_type` (COMMENT:
-   «Тип сообщения», значения S/E/W/I) — дубля в постановке нет. **Но** семантически «тип сообщения»
-   для человека — скорее NOB1/NOB2 (interaction_code), а status_type — это статус (SUCCESS/ERROR).
-   Стоит подтвердить у Кудряшова, что имелось в виду под «типом сообщения» (оба поля).
-3. **Формат констант:** одна JSON-константа (вариант A) или набор отдельных (вариант B)?
-4. **Граница «с определённой даты»:** `created_at >= дата` (удалять старше даты) — подтвердить.
-5. **Полный перечень `description` для приставки «НОБ.»** (§5) — что относится/не относится к РНУ.
-6. **Релиз/инкремент** для миграций (1.7.0 / 1.8.0) и место «информационной таблицы» в Confluence (§7).
-7. Связанные клоны (HRPY-35745 и др.) про «дату начисления НОБ» — отдельная ли ветка, не входит
-   ли в эту задачу (в постановке HRPY-35600 не упоминается).
-
----
-
-## 7. Где в Confluence положить «информационную таблицу»
-
-Страница-корень сервиса: **20734951666** «Реализация сервиса Payroll.ReportsTax» (space PAYROLL).
-
-Декомпозиция (подстраницы в меню):
-
-- **18725831995** «РНУ НДФЛ» → `1. Спецификация на разработку` (21904786104),
-  `2. Структура данных` (20734953415) → `2 - Настроечные таблицы (схема rnu_setting)` (**21402223348**),
-  `3. Интеграционные взаимодействия` (20734953010), …
-- **22729928847** «ConfigManager — Управление настройками app-payroll-reports-tax» — таблица
-  «настройка/тип/название в ConfigManager», как включать/выключать, ссылки на стенды.
-- **21495516559** «2.3 настройки ReportsTax (основные)» — где уже есть раздел про `constant_set`.
-- **24650679834** «Автоматическая проверка расчета налога — РНУ НДФЛ», **21242480753**
-  «Логирование бизнес-данных», **24388078744** «Релизы/истории» и др.
-
-«Соответствующий раздел» для информационной таблицы о механизме очистки `interaction_log`
-(логирование взаимодействий / настроечные константы):
-- либо в `2 - Настроечные таблицы (схема rnu_setting)` (**21402223348**) — рядом с `constant_set`,
-- либо в `Логирование бизнес-данных` (**21242480753**),
-- либо под корнем на 20734951666 (как отдельная страница/таблица).
-
-**Согласовать с Кудряшовым точное место.** В таблице отразить: `parameter` константы, назначение
-(какой фильтр: дата / тип сообщения / год), формат значения, что выключено по умолчанию, cron/способ
-запуска, пример `POST /v1/constant-set/set-value`, пример SQL.
-
----
-
-## 8. Быстрые ссылки
-
-| Что | Где |
-|---|---|
-| Jira-задача | https://jira.sberbank.ru/browse/HRPY-35600 |
-| Корень сервиса в Confluence | https://confluence.sberbank.ru/pages/viewpage.action?pageId=20734951666 |
-| Настроечные таблицы `rnu_setting` | https://confluence.sberbank.ru/pages/viewpage.action?pageId=21402223348 |
-| ConfigManager | https://confluence.sberbank.ru/pages/viewpage.action?pageId=22729928847 |
-| Настройки ReportsTax (основные) | https://confluence.sberbank.ru/pages/viewpage.action?pageId=21495516559 |
-| Логирование бизнес-данных | https://confluence.sberbank.ru/pages/viewpage.action?pageId=21242480753 |
-| РНУ НДФЛ (раздел) | https://confluence.sberbank.ru/pages/viewpage.action?pageId=18725831995 |
-| Абс. спека: interaction-log | `specification/absolut/04-interaction-log/` |
-| Абс. спека: config / переключатели | `specification/absolut/00-general/config.md` |
-| Образец задачи HRPY-32209 (переключатели) | `specification/increment/1.5.0/HRPY-32209/increment.md` |
-| Разовая очистка HRPY-34301 | `HRP-pipeline/.../v1.7.0/20261207-00-2-truncate_payroll_tables.sql` |
-| Миграции констант (v1.5.0) | `src/test/resources/db/changelog/v1.5.0/20261106-00-1-insert_process_switch_constants.sql`, `20261110-00-1-insert_constant_skipped_system_codes.sql` |
-| Миграции констант версий (v1.7.0) | `.../v1.7.0/20261210-00-1-insert_constant_set_endpoint_versions.sql` |
-
----
-
-## 9. Итог (что делать по шагам)
-
-1. Согласовать с Кудряшовым пункты §6 (точка входа, формат констант, толкование «идентификатор
-   записи interaction», перечень «НОБ.», релиз, место в Confluence).
-2. Добавить константы очистки в `rnu_setting.constant_set` (миграция в обоих деревьях, пустые
-   значения, `ON CONFLICT DO NOTHING`) + константы в `GlobalConstants`.
-3. Реализовать `DELETE`-метод в `InteractionLogCustomRepository` c фильтрами
-   (`created_at` / `interaction_code` / `year`, опционально `epk_id`/`request_id`).
-4. Реализовать `InteractionLogCleanupJob extends AbstractJob` (cron из `application.yml`,
-   чтение констант через `ConstantSetService`, fail-closed, батч/логирование).
-5. Обновить `description` нужных констант приставкой «НОБ.» (одна UPDATE-миграция).
-6. Актуализировать `specification/absolut/04-interaction-log/*` и `00-general/config.md`.
-7. Создать «информационную таблицу» в Confluence в согласованном разделе (§7) — и поправить
-   существующую таблицу `constant_set` на странице 21495516559 по актуальному списку §3.4
-   (устранить расхождения из §3.5: значения `validation_run_auto`/`ndfl_rounding`, удалить
-   `rnu_ndfl_launch_v2`, добавить 10 отсутствующих констант).
-8. Тесты: `InteractionLogCleanupJobTest`, при новой логике — `ConstantSetServiceImplTest`;
-   `MainTableNameEnumConsistencyTest` не должен падать; прогон `mvn test`.
+С А. С. Кудряшовым согласовать запуск по расписанию, пять отдельных констант, направление отбора по дате, перечень описаний с префиксом «НОБ.» и раздел Confluence.
